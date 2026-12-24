@@ -4,6 +4,7 @@ mod db;
 mod error;
 mod routes;
 mod state;
+mod stun;
 
 use std::{
     net::SocketAddr,
@@ -76,7 +77,10 @@ async fn main() {
         .parse()
         .expect("BIND_ADDR must be a valid socket address like 0.0.0.0:8090");
 
-    tracing::info!("signalbox signaling server listening on http://{addr}");
+    let stun_addr = std::env::var("STUN_ADDR").unwrap_or_else(|_| cfg.bind_addr.clone());
+    tokio::spawn(stun::run_stun_server(stun_addr));
+
+        tracing::info!("signalbox signaling server listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind address");

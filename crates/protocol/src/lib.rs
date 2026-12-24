@@ -176,6 +176,10 @@ pub enum ClientSignalMsg {
     KickMember {
         peer_id: String,
     },
+    /// Host updates or clears the current room password.
+    SetRoomPassword {
+        password: Option<String>,
+    },
 }
 
 /// Messages pushed from `signalbox-server` -> Desktop Client over `/ws/signal`.
@@ -230,4 +234,7 @@ pub enum ServerSignalMsg {
         reason: String,
     },
     RoomLeft,
+    RoomPasswordUpdated {
+        has_password: bool,
+    },
 }

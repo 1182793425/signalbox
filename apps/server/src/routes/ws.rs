@@ -20,7 +20,8 @@ use crate::{
 
 #[derive(Debug, Deserialize)]
 pub struct WsAuthQuery {
-    pub token: String,
+    pub token: Option<String>,
+    pub nickname: Option<String>,
 }
 
 pub async fn signal_ws(
@@ -28,7 +29,26 @@ pub async fn signal_ws(
     Query(query): Query<WsAuthQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, AppError> {
-    let user = verify_token_and_load_user(&state, &query.token)?;
+    let user = if let Some(tok) = query.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        verify_token_and_load_user(&state, tok)?
+    } else {
+        let nick = query
+            .nickname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Guest");
+        let display_name: String = nick.chars().take(24).collect();
+        let pid = format!("g-{}", Uuid::new_v4().simple());
+        UserRow {
+            id: pid.clone(),
+            username: pid,
+            display_name,
+            password_hash: String::new(),
+            token_version: 0,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        }
+    };
     Ok(ws.on_upgrade(move |socket| handle_socket(state, user, socket)))
 }
 
@@ -82,48 +102,68 @@ async fn handle_socket(state: AppState, user: UserRow, socket: WebSocket) {
     notify_friends_presence(&state, &user.id, true, None).await;
 
     let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            let should_close = matches!(
-                msg,
-                ServerSignalMsg::Error { ref code, .. }
-                    if code == "SESSION_REVOKED" || code == "SESSION_REPLACED" || code == "LOGGED_OUT"
-            );
-            if let Ok(text) = serde_json::to_string(&msg) {
-                if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                    break;
+        let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        ping_tick.tick().await;
+        loop {
+            tokio::select! {
+                maybe_msg = rx.recv() => {
+                    let Some(msg) = maybe_msg else { break; };
+                    let should_close = matches!(
+                        msg,
+                        ServerSignalMsg::Error { ref code, .. }
+                            if code == "SESSION_REVOKED" || code == "SESSION_REPLACED" || code == "LOGGED_OUT"
+                    );
+                    if let Ok(text) = serde_json::to_string(&msg) {
+                        if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    if should_close {
+                        let _ = ws_tx.close().await;
+                        break;
+                    }
                 }
-            }
-            if should_close {
-                let _ = ws_tx.close().await;
-                break;
+                _ = ping_tick.tick() => {
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
-        match frame {
-            Message::Text(raw) => match serde_json::from_str::<ClientSignalMsg>(&raw) {
-                Ok(msg) => handle_client_msg(&state, &user, msg).await,
-                Err(_) => send_error(&tx, "BAD_MESSAGE", "无法解析信令消息"),
+    let idle_timeout = std::time::Duration::from_secs(35);
+    loop {
+        match tokio::time::timeout(idle_timeout, ws_rx.next()).await {
+            Ok(Some(Ok(frame))) => match frame {
+                Message::Text(raw) => match serde_json::from_str::<ClientSignalMsg>(&raw) {
+                    Ok(msg) => handle_client_msg(&state, &user, msg).await,
+                    Err(_) => send_error(&tx, "BAD_MESSAGE", "无法解析信令消息"),
+                },
+                Message::Pong(_) | Message::Ping(_) => {}
+                Message::Close(_) => break,
+                _ => {}
             },
-            Message::Close(_) => break,
-            _ => {}
+            // Idle timeout (half-open/crashed client) or transport error -> disconnect & clean up room.
+            _ => break,
         }
     }
 
     // Only clean up if this connection is still the active one for the user.
-    let is_current = {
+    let disconnected_room = {
         let mut p = state.presence.write().await;
         match p.online.get(&user.id) {
             Some(entry) if entry.conn_id == conn_id => {
-                p.online.remove(&user.id);
-                true
+                let removed = p.online.remove(&user.id);
+                Some(removed.and_then(|e| e.current_room_id))
             }
-            _ => false,
+            _ => None,
         }
     };
-    if is_current {
-        leave_current_room(&state, &user.id).await;
+    if let Some(maybe_rid) = disconnected_room {
+        if let Some(rid) = maybe_rid {
+            leave_room_by_id(&state, &user.id, &rid).await;
+        }
         notify_friends_presence(&state, &user.id, false, None).await;
     }
     writer.abort();
@@ -495,6 +535,49 @@ async fn handle_client_msg(state: &AppState, user: &UserRow, msg: ClientSignalMs
                 .await;
             }
         }
+        ClientSignalMsg::SetRoomPassword { password } => {
+            let new_hash = match password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(pw) => match hash_password_async(pw.to_string()).await {
+                    Ok(h) => Some(h),
+                    Err(_) => {
+                        send_error_to(state, &user.id, "INTERNAL_ERROR", "修改密码失败").await;
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let upd = {
+                let mut p = state.presence.write().await;
+                let Some(room_id) = p.online.get(&user.id).and_then(|e| e.current_room_id.clone())
+                else {
+                    return;
+                };
+                let Some(room) = p.rooms.get_mut(&room_id) else {
+                    return;
+                };
+                if room.host_id != user.id {
+                    send_to_user_locked(
+                        &p,
+                        &user.id,
+                        ServerSignalMsg::Error {
+                            code: "ONLY_HOST".to_string(),
+                            message: "只有房主可以修改房间密码".to_string(),
+                        },
+                    );
+                    return;
+                }
+                room.password_hash = new_hash;
+                Some((room_id, room.password_hash.is_some()))
+            };
+            if let Some((room_id, has_password)) = upd {
+                broadcast_room(
+                    state,
+                    &room_id,
+                    ServerSignalMsg::RoomPasswordUpdated { has_password },
+                )
+                .await;
+            }
+        }
         ClientSignalMsg::KickMember { peer_id } => {
             if peer_id == user.id {
                 return;
@@ -543,23 +626,27 @@ async fn handle_client_msg(state: &AppState, user: &UserRow, msg: ClientSignalMs
 }
 
 async fn leave_current_room(state: &AppState, user_id: &str) {
+    let rid = {
+        let mut p = state.presence.write().await;
+        p.online
+            .get_mut(user_id)
+            .and_then(|e| e.current_room_id.take())
+    };
+    if let Some(rid) = rid {
+        leave_room_by_id(state, user_id, &rid).await;
+    }
+}
+
+async fn leave_room_by_id(state: &AppState, user_id: &str, rid: &str) {
     let left_info = {
         let mut p = state.presence.write().await;
-        let room_id = p
-            .online
-            .get_mut(user_id)
-            .and_then(|e| e.current_room_id.take());
-        let Some(rid) = room_id else {
-            return;
-        };
-
-        let Some(room) = p.rooms.get_mut(&rid) else {
+        let Some(room) = p.rooms.get_mut(rid) else {
             return;
         };
         room.members.remove(user_id);
 
         if room.members.is_empty() {
-            p.rooms.remove(&rid);
+            p.rooms.remove(rid);
             return;
         }
 
@@ -572,7 +659,7 @@ async fn leave_current_room(state: &AppState, user_id: &str) {
         }
         let relay_change = room.recompute_relay();
         let remaining: Vec<String> = room.members.keys().cloned().collect();
-        (rid, remaining, relay_change)
+        (rid.to_string(), remaining, relay_change)
     };
 
     let (rid, remaining, relay_change) = left_info;
