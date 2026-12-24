@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use signalbox_protocol::{
@@ -26,6 +27,8 @@ pub struct PresenceState {
     pub online: HashMap<String, OnlineEntry>,
     /// Live signaling rooms (zero business data, only metadata & peer cards).
     pub rooms: HashMap<String, LiveRoom>,
+    /// Anti-brute-force tracker for room password failures: `room_id -> (fail_count, window_start)`.
+    pub join_failures: HashMap<String, (u32, Instant)>,
 }
 
 pub struct OnlineEntry {
@@ -38,6 +41,7 @@ pub struct LiveRoom {
     pub id: String,
     pub name: String,
     pub password_hash: Option<String>,
+    pub hidden: bool,
     pub host_id: String,
     pub host_name: String,
     pub members: HashMap<String, RoomMember>,

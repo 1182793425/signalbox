@@ -3,6 +3,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Query, State,
     },
+    http::HeaderMap,
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -22,13 +23,28 @@ use crate::{
 pub struct WsAuthQuery {
     pub token: Option<String>,
     pub nickname: Option<String>,
+    pub access_key: Option<String>,
 }
 
 pub async fn signal_ws(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<WsAuthQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, AppError> {
+    if let Some(expected) = state.config.access_key.as_deref() {
+        let supplied = headers
+            .get("x-access-key")
+            .and_then(|v| v.to_str().ok())
+            .or(query.access_key.as_deref())
+            .unwrap_or("");
+        if supplied != expected {
+            return Err(AppError::unauthorized(
+                "INVALID_ACCESS_KEY",
+                "信令服务器访问口令无效或未提供",
+            ));
+        }
+    }
     let user = if let Some(tok) = query.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         verify_token_and_load_user(&state, tok)?
     } else {
@@ -177,6 +193,7 @@ async fn handle_client_msg(state: &AppState, user: &UserRow, msg: ClientSignalMs
         ClientSignalMsg::CreateRoom {
             name,
             password,
+            hidden,
             public_key,
             network,
         } => {
@@ -203,6 +220,7 @@ async fn handle_client_msg(state: &AppState, user: &UserRow, msg: ClientSignalMs
                 id: room_id.clone(),
                 name: clean_name.to_string(),
                 password_hash,
+                hidden,
                 host_id: user.id.clone(),
                 host_name: user.display_name.clone(),
                 members: Default::default(),
@@ -272,8 +290,42 @@ async fn handle_client_msg(state: &AppState, user: &UserRow, msg: ClientSignalMs
             };
 
             if let Some(hash) = pw_hash {
+                // Anti-brute-force rate limit: max 5 failed password attempts per 60s per room.
+                let now = std::time::Instant::now();
+                let locked = {
+                    let mut p = state.presence.write().await;
+                    if let Some((cnt, win_start)) = p.join_failures.get(&room_id) {
+                        if now.duration_since(*win_start) < std::time::Duration::from_secs(60) {
+                            *cnt >= 5
+                        } else {
+                            p.join_failures.remove(&room_id);
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if locked {
+                    send_error_to(
+                        state,
+                        &user.id,
+                        "RATE_LIMITED",
+                        "该房间密码错误次数过多，请 60 秒后再试",
+                    )
+                    .await;
+                    return;
+                }
+
                 let supplied = password.unwrap_or_default();
                 if !verify_password_async(supplied, hash).await {
+                    let mut p = state.presence.write().await;
+                    let entry = p.join_failures.entry(room_id.clone()).or_insert((0, now));
+                    if now.duration_since(entry.1) >= std::time::Duration::from_secs(60) {
+                        *entry = (1, now);
+                    } else {
+                        entry.0 += 1;
+                    }
+                    drop(p);
                     send_error_to(state, &user.id, "WRONG_PASSWORD", "房间密码不正确").await;
                     return;
                 }

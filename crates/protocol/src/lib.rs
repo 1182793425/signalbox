@@ -141,6 +141,8 @@ pub enum ClientSignalMsg {
         name: String,
         #[serde(default)]
         password: Option<String>,
+        #[serde(default)]
+        hidden: bool,
         public_key: String,
         #[serde(default)]
         network: NetworkHint,

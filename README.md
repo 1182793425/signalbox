@@ -41,6 +41,7 @@ cargo run --release -p signalbox-server
 | `DB_PATH` | `./data/signalbox.db` | SQLite 数据库文件路径 |
 | `JWT_SECRET` | 随机临时密钥 | JWT 签名密钥（生产环境必须固定） |
 | `JWT_TTL_DAYS` | `30` | JWT 有效期（天，`1..=365`） |
+| `SIGNALBOX_ACCESS_KEY` | 空（不启用） | 可选服务器访问口令；启用后 `/api/rooms` 与 `/ws/signal` 需携带 `X-Access-Key` 或 `?access_key=` |
 
 ---
 
@@ -81,7 +82,7 @@ cargo run --release -p signalbox-server
 | `type` | 字段 | 说明 |
 | :--- | :--- | :--- |
 | `ping` | — | 心跳保活 |
-| `create_room` | `name`, `password?`, `public_key`, `network?` | 创建房间并分配 `10.88.0.x` |
+| `create_room` | `name`, `password?`, `hidden?`, `public_key`, `network?` | 创建房间并分配 `10.88.0.x`（`hidden: true` 不显示在大厅） |
 | `join_room` | `room_id`, `password?`, `public_key`, `network?` | 加入房间 |
 | `leave_room` | — | 离开当前房间 |
 | `update_candidates` | `candidates[]`, `network?` | 广播 ICE/UDP 候选地址并重算中继节点 |

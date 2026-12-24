@@ -6,6 +6,9 @@ pub struct Config {
     pub db_path: String,
     pub jwt_secret: String,
     pub jwt_ttl_days: i64,
+    /// Optional server access key (`SIGNALBOX_ACCESS_KEY`). When set, `/api/rooms` and `/ws/signal`
+    /// reject requests without matching `X-Access-Key` header or `?access_key=` query parameter.
+    pub access_key: Option<String>,
 }
 
 impl Config {
@@ -25,12 +28,17 @@ impl Config {
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|v| *v > 0 && *v <= 365)
             .unwrap_or(30);
+        let access_key = env::var("SIGNALBOX_ACCESS_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         Self {
             bind_addr,
             db_path,
             jwt_secret,
             jwt_ttl_days,
+            access_key,
         }
     }
 }
